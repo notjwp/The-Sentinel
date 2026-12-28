@@ -58,6 +58,34 @@ _CREDENTIAL_PATTERNS = tuple(
     (rule, re.compile(pattern), label) for rule, pattern, label in _CREDENTIAL_SHAPES
 )
 
+# A name ending in `key` is too generic to flag on its own — sort_key,
+# cache_key and primary_key are not credentials — so when that is all there is,
+# the VALUE has to carry the evidence instead: 20+ characters with no separator
+# or whitespace is key material, not an identifier. SecurityService applies the
+# same pair of tests to every file this engine does not claim, so a credential
+# is judged the same way whether it lands in a .py or a .md.
+_OPAQUE_KEY_VALUE_RE = re.compile(r"\A[A-Za-z0-9+/=.]{20,}\Z")
+
+
+def _is_opaque_key_name(name: str) -> bool:
+    """True when the name's last segment is the generic word `key`."""
+    return name.lower().split(".")[-1].split("_")[-1] == "key"
+
+
+def _looks_like_key_material(value: str) -> bool:
+    return _OPAQUE_KEY_VALUE_RE.match(value) is not None
+
+
+def _matches_credential_shape(value: str) -> bool:
+    """True when a shape rule can name the vendor, which is the better finding.
+
+    `visit_Constant` reports at most one finding per line, so a generic
+    `*_key` match that claimed the line first would downgrade
+    "Hardcoded AWS access key ID" to "Credential 'aws_key'". Specific wins.
+    """
+    return any(pattern.search(value) for _, pattern, _ in _CREDENTIAL_PATTERNS)
+
+
 # Words that make a string look like SQL rather than prose.
 _SQL_VERBS = frozenset({"select", "insert", "update", "delete", "merge"})
 _SQL_STRUCTURE = frozenset({"from", "where", "into", "set", "values", "join"})
@@ -154,7 +182,10 @@ class _SecurityVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             name = _target_name(target)
-            if not name or not _is_secret_name(name):
+            if not name:
+                continue
+            named_credential = _is_secret_name(name)
+            if not named_credential and not _is_opaque_key_name(name):
                 continue
             # A Constant string is a literal in the source. Anything else — a
             # call to os.environ.get, a name, an f-string — is a value fetched
@@ -162,6 +193,10 @@ class _SecurityVisitor(ast.NodeVisitor):
             if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 if not node.value.value.strip():
                     continue  # empty placeholder, e.g. `password = ""`
+                if not named_credential and not _looks_like_key_material(node.value.value):
+                    continue  # a generic *_key holding something that is not a key
+                if not named_credential and _matches_credential_shape(node.value.value):
+                    continue  # visit_Constant names the vendor; it reports this line
                 self._add(
                     node,
                     rule="hardcoded_secret",

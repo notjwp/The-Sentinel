@@ -88,6 +88,65 @@ class SecurityService:
             description="Possible hardcoded password assignment detected.",
             recommendation="Store passwords outside source code and use secure secret injection.",
         ),
+        # The four rules above cover a credential only when its NAME is spelled
+        # exactly `api_key`/`password` or its VALUE carries a recognizable
+        # vendor prefix. That left a gap worth naming: every file that is not a
+        # parseable `.py` — markdown, JavaScript, YAML, .env samples — is seen
+        # by this engine alone, so a secret those four miss is detected by
+        # nothing at all. The two rules below close it, mirroring the name and
+        # shape heuristics ASTSecurityService already applies to Python.
+        _RuleSpec(
+            rule="credential_assignment",
+            pattern=r"(?i)(?:secret|token|credential|passwd|pwd|apikey)\s*[:=]\s*[\"'][^\"']+[\"']",
+            severity=SeverityLevel.HIGH,
+            vulnerability_type="hardcoded_secret",
+            description="Credential-named variable assigned a literal value.",
+            recommendation="Load the value from the environment or a secrets manager.",
+        ),
+        # `key` on its own is too generic a word to treat as a credential —
+        # sort_key, cache_key and primary_key are not secrets — which is why
+        # ASTSecurityService excludes it from its name list. So the value has to
+        # carry the evidence instead: 20+ characters with no separator or space
+        # is key material, not an identifier. The lookbehind keeps the word a
+        # whole segment, so `amz_key` matches and `monkey` does not.
+        _RuleSpec(
+            rule="opaque_credential_assignment",
+            pattern=r"(?i)(?<![A-Za-z])key\s*[:=]\s*[\"'][A-Za-z0-9+/=.]{20,}[\"']",
+            severity=SeverityLevel.HIGH,
+            vulnerability_type="hardcoded_secret",
+            description="Key-named variable assigned a literal that looks like key material.",
+            recommendation="Rotate the value and load it from a secure runtime source.",
+        ),
+        _RuleSpec(
+            rule="github_token",
+            pattern=r"gh[pousr]_[A-Za-z0-9]{20,}",
+            severity=SeverityLevel.HIGH,
+            vulnerability_type="hardcoded_secret",
+            description="Potential GitHub token hardcoded in source.",
+            recommendation="Revoke the token and load it from a secure runtime source.",
+        ),
+        _RuleSpec(
+            rule="slack_token",
+            pattern=r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            severity=SeverityLevel.HIGH,
+            vulnerability_type="hardcoded_secret",
+            description="Potential Slack token hardcoded in source.",
+            recommendation="Revoke the token and load it from a secure runtime source.",
+        ),
+        # A bare BEGIN line is not a leak. Fixtures and docs are full of them
+        # with nothing underneath, and reporting those teaches people to ignore
+        # the rule, so this requires the base64 body that makes it a real key.
+        _RuleSpec(
+            rule="private_key_block",
+            pattern=(
+                r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+                r"[A-Za-z0-9+/=\s]{40,}"
+            ),
+            severity=SeverityLevel.HIGH,
+            vulnerability_type="hardcoded_secret",
+            description="Private key block embedded in source.",
+            recommendation="Remove the key, rotate it, and load it from a secret store.",
+        ),
         _RuleSpec(
             rule="command_injection",
             pattern=r"(?:os\.system\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)|subprocess\.[A-Za-z_]+\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*shell\s*=\s*True\s*\))",
@@ -129,6 +188,15 @@ class SecurityService:
             recommendation="Set shell=False and pass command arguments as a list.",
         ),
     )
+    # The two name-based credential rules are deliberately broad, so a literal
+    # a dedicated rule already caught would otherwise be reported twice. The
+    # specific rule wins: a generic match overlapping another hardcoded_secret
+    # match is dropped. Only these two are ever suppressed, so every pairing
+    # that predates them is unchanged.
+    GENERIC_CREDENTIAL_RULES: frozenset[str] = frozenset(
+        {"credential_assignment", "opaque_credential_assignment"}
+    )
+
     COMPILED_RULES: tuple[tuple[_RuleSpec, re.Pattern[str]], ...] = tuple(
         (spec, re.compile(spec.pattern)) for spec in RULES
     )
@@ -137,6 +205,9 @@ class SecurityService:
         "aws_access_key": ("AKIA",),
         "api_key_assignment": ("api_key",),
         "password_assignment": ("password",),
+        "github_token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+        "slack_token": ("xox",),
+        "private_key_block": ("PRIVATE KEY",),
         "command_injection": ("os.system(", "subprocess."),
         "eval_call": ("eval(",),
         "exec_call": ("exec(",),
@@ -198,6 +269,11 @@ class SecurityService:
         )
 
     @staticmethod
+    def _overlaps(span: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
+        start, end = span
+        return any(start < other_end and other_start < end for other_start, other_end in spans)
+
+    @staticmethod
     def _line_number(code: str, start_index: int) -> int:
         return code.count("\n", 0, start_index) + 1
 
@@ -221,27 +297,42 @@ class SecurityService:
                 "severity": SeverityLevel.LOW,
             }
 
-        findings: list[Finding] = []
-
+        matched: list[tuple[_RuleSpec, tuple[int, int], str]] = []
         for spec, compiled_pattern in self.COMPILED_RULES:
             triggers = self.RULE_TRIGGERS.get(spec.rule, ())
             if triggers and not any(trigger in code for trigger in triggers):
                 continue
+            matched.extend(
+                (spec, match.span(), match.group(0)) for match in compiled_pattern.finditer(code)
+            )
+
+        specific_secret_spans = [
+            span
+            for spec, span, _ in matched
+            if spec.vulnerability_type == "hardcoded_secret"
+            and spec.rule not in self.GENERIC_CREDENTIAL_RULES
+        ]
+
+        findings: list[Finding] = []
+        for spec, span, match_text in matched:
+            if spec.rule in self.GENERIC_CREDENTIAL_RULES and self._overlaps(
+                span, specific_secret_spans
+            ):
+                continue
 
             category, owasp_category = self._classify(spec.vulnerability_type)
-            for match in compiled_pattern.finditer(code):
-                findings.append(
-                    Finding(
-                        rule=spec.rule,
-                        match=match.group(0),
-                        severity=spec.severity,
-                        category=category,
-                        owasp_category=owasp_category,
-                        description=spec.description,
-                        line=self._line_number(code, match.start()),
-                        recommendation=spec.recommendation,
-                    )
+            findings.append(
+                Finding(
+                    rule=spec.rule,
+                    match=match_text,
+                    severity=spec.severity,
+                    category=category,
+                    owasp_category=owasp_category,
+                    description=spec.description,
+                    line=self._line_number(code, span[0]),
+                    recommendation=spec.recommendation,
                 )
+            )
 
         findings.extend(self._analyze_sql_patterns(code))
 
